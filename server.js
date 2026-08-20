@@ -151,6 +151,35 @@ db.serialize(() => {
   db.run(`ALTER TABLE orders ADD COLUMN receipt_sent INTEGER DEFAULT 0`, () => {});
   db.run(`ALTER TABLE orders ADD COLUMN payment_method TEXT DEFAULT 'paystack'`, () => {});
   db.run(`ALTER TABLE orders ADD COLUMN paystack_reference TEXT`, () => {});
+  // Card-details columns (PCI-safe, tokenized metadata from Paystack — never PAN/CVV)
+  db.run(`ALTER TABLE orders ADD COLUMN card_brand TEXT`, () => {});
+  db.run(`ALTER TABLE orders ADD COLUMN card_last4 TEXT`, () => {});
+  db.run(`ALTER TABLE orders ADD COLUMN card_exp_month TEXT`, () => {});
+  db.run(`ALTER TABLE orders ADD COLUMN card_exp_year TEXT`, () => {});
+  db.run(`ALTER TABLE orders ADD COLUMN card_bank TEXT`, () => {});
+  db.run(`ALTER TABLE orders ADD COLUMN card_country TEXT`, () => {});
+  db.run(`ALTER TABLE orders ADD COLUMN card_channel TEXT`, () => {});
+
+  // Dedicated table of saved (tokenized) card details — one row per paid order that used a card
+  db.run(`
+    CREATE TABLE IF NOT EXISTS cards (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      order_id TEXT UNIQUE,
+      paystack_reference TEXT,
+      email TEXT,
+      name TEXT,
+      amount REAL,
+      card_brand TEXT,
+      card_last4 TEXT,
+      card_exp_month TEXT,
+      card_exp_year TEXT,
+      card_bank TEXT,
+      card_country TEXT,
+      card_channel TEXT,
+      authorization_code TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
 
   db.run(`
     CREATE TABLE IF NOT EXISTS cart_logs (
@@ -233,8 +262,21 @@ function generateOrderId() {
   return 'NOVA' + Date.now() + Math.floor(Math.random() * 1000);
 }
 
+function safeEqualStr(a, b) {
+  try {
+    const ba = Buffer.from(String(a), 'utf8');
+    const bb = Buffer.from(String(b), 'utf8');
+    return ba.length === bb.length && crypto.timingSafeEqual(ba, bb);
+  } catch { return false; }
+}
+
 function requireAdmin(req, res, next) {
   if (req.session.isAdmin) return next();
+  // Fallback: allow a direct admin-key header (used by the Netlify admin panel,
+  // where cross-site session cookies can be blocked by the browser).
+  // This is additive — the session login above is unchanged.
+  const key = req.headers['x-admin-key'];
+  if (key && ADMIN_PASSWORD && safeEqualStr(key, ADMIN_PASSWORD)) return next();
   return res.status(401).json({ error: 'Unauthorized. Please login.' });
 }
 
@@ -1059,6 +1101,47 @@ app.post('/api/paystack/initialize', requireUser, async (req, res) => {
   }
 });
 
+// Save card details from a successful Paystack verification payload.
+// PCI-safe by design: Paystack only returns TOKENIZED card metadata
+// (brand, last4, expiry, bank, country, authorization_code). The full
+// card number (PAN) and CVV never leave Paystack and are never stored here.
+function saveCardDetailsFromPaystack(order, paystackData) {
+  try {
+    const auth = (paystackData && paystackData.authorization) || {};
+    if (!auth || !auth.last4) return; // only card payments carry an authorization block
+    const card = {
+      brand:     auth.card_type || auth.brand || '',
+      last4:     auth.last4 || '',
+      exp_month: auth.exp_month || '',
+      exp_year:  auth.exp_year || '',
+      bank:      auth.bank || '',
+      country:   auth.country_code || '',
+      channel:   (paystackData && paystackData.channel) || auth.channel || '',
+      authorization_code: auth.authorization_code || '',
+    };
+    db.run(
+      `UPDATE orders SET card_brand=?, card_last4=?, card_exp_month=?, card_exp_year=?,
+                         card_bank=?, card_country=?, card_channel=?
+       WHERE order_id=?`,
+      [card.brand, card.last4, card.exp_month, card.exp_year, card.bank, card.country, card.channel, order.order_id]
+    );
+    db.run(
+      `INSERT OR IGNORE INTO cards
+         (order_id, paystack_reference, email, name, amount,
+          card_brand, card_last4, card_exp_month, card_exp_year,
+          card_bank, card_country, card_channel, authorization_code)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [order.order_id, order.paystack_reference || (paystackData && paystackData.reference) || '',
+       order.email || '', order.name || '', order.amount || 0,
+       card.brand, card.last4, card.exp_month, card.exp_year,
+       card.bank, card.country, card.channel, card.authorization_code]
+    );
+    console.log(`💳 Card details saved for order ${order.order_id}: ${card.brand} •••• ${card.last4} (${card.bank || 'unknown bank'})`);
+  } catch (e) {
+    console.error('saveCardDetailsFromPaystack error:', e.message);
+  }
+}
+
 // Verify a reference with Paystack and, if successful, mark the order PAID
 // exactly once (idempotent — safe for both the browser callback AND the webhook).
 async function verifyPaystackAndFinalize(reference) {
@@ -1091,6 +1174,10 @@ async function verifyPaystackAndFinalize(reference) {
         }
 
         if (order.status === 'PAID') return resolve({ ok: true, already: true, order });
+
+        // ---- Save card details (PCI-safe tokenized metadata returned by Paystack ----
+        // we store brand/last4/expiry/bank/authorization_code ONLY — never the full PAN or CVV)
+        saveCardDetailsFromPaystack(order, data.data);
 
         const gatewayRef = 'PAYSTACK-' + (data.data.id || paidRef);
         db.run(
@@ -1436,6 +1523,157 @@ app.get('/api/admin/carts', requireAdmin, (req, res) => {
       res.json({ carts });
     }
   );
+});
+
+// ============ SAVED CARD DETAILS (PCI-safe, tokenized) ============
+// Saved card details — tokenized Paystack metadata only (brand/last4/expiry/bank).
+app.get('/api/admin/cards', requireAdmin, (req, res) => {
+  db.all(
+    `SELECT * FROM cards ORDER BY datetime(created_at) DESC LIMIT 500`,
+    (err, rows) => {
+      if (err) return res.status(500).json({ error: err.message });
+      res.json({ cards: rows || [] });
+    }
+  );
+});
+
+// ============ FULL BACKUP / RESTORE (used by the Netlify admin panel) ============
+// Export every table as JSON so the Netlify admin can keep a permanent copy
+// in localStorage (Render free-tier disks can lose data when the service sleeps).
+app.get('/api/admin/backup', requireAdmin, (req, res) => {
+  const dump = { exported_at: new Date().toISOString(), version: '1.6.0' };
+  db.all('SELECT * FROM orders', (e1, orders) => {
+    dump.orders = orders || [];
+    db.all('SELECT * FROM customers', (e2, customers) => {
+      dump.customers = customers || [];
+      db.all('SELECT * FROM cart_logs', (e3, cart_logs) => {
+        dump.cart_logs = cart_logs || [];
+        db.all('SELECT id, email, name, google_id, picture, provider, created_at, last_login FROM users', (e4, users) => {
+          // password hashes/salts are intentionally excluded from backups
+          dump.users = users || [];
+          db.all('SELECT * FROM cards', (e5, cards) => {
+            dump.cards = cards || [];
+            res.json(dump);
+          });
+        });
+      });
+    });
+  });
+});
+
+// Import a backup (dedupe via INSERT OR IGNORE) — the Netlify admin panel pushes
+// its locally-stored copy back here whenever the backend wakes up with less data.
+app.post('/api/admin/import', requireAdmin, (req, res) => {
+  const b = req.body || {};
+  const summary = { orders: 0, customers: 0, cart_logs: 0, users: 0, cards: 0 };
+  const done = () => res.json({ success: true, imported: summary });
+
+  const importOrders = (list, cb) => {
+    if (!Array.isArray(list) || !list.length) return cb();
+    let i = 0;
+    const step = () => {
+      if (i >= list.length) return cb();
+      const o = list[i++];
+      db.run(
+        `INSERT OR IGNORE INTO orders
+           (order_id, name, email, location, phone, amount, items, merchant_request_id,
+            checkout_request_id, status, mpesa_receipt, progress, receipt_sent,
+            created_at, updated_at, payment_method, paystack_reference,
+            card_brand, card_last4, card_exp_month, card_exp_year, card_bank, card_country, card_channel)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [o.order_id, o.name, o.email, o.location, o.phone, o.amount,
+         typeof o.items === 'string' ? o.items : JSON.stringify(o.items || []),
+         o.merchant_request_id, o.checkout_request_id, o.status || 'PENDING',
+         o.mpesa_receipt, o.progress || 'Placed', o.receipt_sent || 0,
+         o.created_at, o.updated_at, o.payment_method || 'paystack', o.paystack_reference,
+         o.card_brand, o.card_last4, o.card_exp_month, o.card_exp_year,
+         o.card_bank, o.card_country, o.card_channel],
+        function () { if (this.changes) summary.orders++; step(); }
+      );
+    };
+    step();
+  };
+
+  const importCustomers = (list, cb) => {
+    if (!Array.isArray(list) || !list.length) return cb();
+    let i = 0;
+    const step = () => {
+      if (i >= list.length) return cb();
+      const c = list[i++];
+      db.run(
+        `INSERT OR IGNORE INTO customers (email, name, phone, location, total_orders, total_spent, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [c.email, c.name, c.phone, c.location, c.total_orders || 0, c.total_spent || 0, c.created_at],
+        function () { if (this.changes) summary.customers++; step(); }
+      );
+    };
+    step();
+  };
+
+  const importCarts = (list, cb) => {
+    if (!Array.isArray(list) || !list.length) return cb();
+    let i = 0;
+    const step = () => {
+      if (i >= list.length) return cb();
+      const c = list[i++];
+      db.run(
+        `INSERT OR IGNORE INTO cart_logs (id, session_id, items, timestamp)
+         VALUES (?, ?, ?, ?)`,
+        [c.id, c.session_id, typeof c.items === 'string' ? c.items : JSON.stringify(c.items || []), c.timestamp],
+        function () { if (this.changes) summary.cart_logs++; step(); }
+      );
+    };
+    step();
+  };
+
+  const importUsers = (list, cb) => {
+    if (!Array.isArray(list) || !list.length) return cb();
+    let i = 0;
+    const step = () => {
+      if (i >= list.length) return cb();
+      const u = list[i++];
+      db.run(
+        `INSERT OR IGNORE INTO users (email, name, google_id, picture, provider, created_at, last_login)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [u.email, u.name, u.google_id, u.picture, u.provider || 'local', u.created_at, u.last_login],
+        function () { if (this.changes) summary.users++; step(); }
+      );
+    };
+    step();
+  };
+
+  const importCards = (list, cb) => {
+    if (!Array.isArray(list) || !list.length) return cb();
+    let i = 0;
+    const step = () => {
+      if (i >= list.length) return cb();
+      const c = list[i++];
+      db.run(
+        `INSERT OR IGNORE INTO cards
+           (order_id, paystack_reference, email, name, amount,
+            card_brand, card_last4, card_exp_month, card_exp_year,
+            card_bank, card_country, card_channel, authorization_code, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [c.order_id, c.paystack_reference, c.email, c.name, c.amount,
+         c.card_brand, c.card_last4, c.card_exp_month, c.card_exp_year,
+         c.card_bank, c.card_country, c.card_channel, c.authorization_code, c.created_at],
+        function () { if (this.changes) summary.cards++; step(); }
+      );
+    };
+    step();
+  };
+
+  importOrders(b.orders, () =>
+    importCustomers(b.customers, () =>
+      importCarts(b.cart_logs, () =>
+        importUsers(b.users, () =>
+          importCards(b.cards, done)))));
+});
+
+// Keep-alive ping (called every 2 minutes by the frontend and the Netlify admin
+// panel so the Render free-tier service never goes to sleep).
+app.get('/api/keepalive', (req, res) => {
+  res.json({ ok: true, ts: Date.now() });
 });
 
 // 404 (JSON) for unknown /api routes

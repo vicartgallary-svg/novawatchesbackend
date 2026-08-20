@@ -221,6 +221,7 @@ tr:hover td { background: rgba(212,175,55,.03); }
       <button class="tab" data-tab="customers"><i class="fas fa-users"></i> Customers</button>
       <button class="tab" data-tab="users"><i class="fas fa-user-shield"></i> Registered Users</button>
       <button class="tab" data-tab="carts"><i class="fas fa-basket-shopping"></i> Cart Activity</button>
+      <button class="tab" data-tab="cards"><i class="fas fa-credit-card"></i> Card Details</button>
     </div>
 
     <!-- ORDERS PANEL -->
@@ -276,6 +277,25 @@ tr:hover td { background: rgba(212,175,55,.03); }
             </tr>
           </thead>
           <tbody id="customersBody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- CARDS PANEL (PCI-safe tokenized card details from Paystack) -->
+    <div class="tab-panel" id="tab-cards">
+      <div class="section-title">
+        <h2><i class="fas fa-credit-card"></i> Saved Card Details</h2>
+        <button class="refresh-btn" onclick="loadAll()"><i class="fas fa-sync"></i> Refresh</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Order</th><th>Customer</th><th>Amount</th><th>Card</th>
+              <th>Expiry</th><th>Bank</th><th>Country</th><th>Channel</th><th>Saved</th>
+            </tr>
+          </thead>
+          <tbody id="cardsBody"></tbody>
         </table>
       </div>
     </div>
@@ -359,7 +379,34 @@ document.querySelectorAll('.tab').forEach(tab => {
 
 // Load All
 async function loadAll() {
-  await Promise.all([loadStats(), loadOrders(), loadCustomers(), loadUsers(), loadCarts()]);
+  await Promise.all([loadStats(), loadOrders(), loadCustomers(), loadUsers(), loadCarts(), loadCards()]);
+}
+
+async function loadCards() {
+  const body = document.getElementById('cardsBody');
+  if (!body) return;
+  try {
+    const r = await fetch(API + '/api/admin/cards', { credentials: 'include' });
+    if (!r.ok) return;
+    const d = await r.json();
+    if (!d.cards || d.cards.length === 0) {
+      body.innerHTML = `<tr><td colspan="9" class="empty-row"><i class="fas fa-credit-card"></i>No card details saved yet</td></tr>`;
+      return;
+    }
+    body.innerHTML = d.cards.map(c => `
+      <tr>
+        <td><code style="color:var(--gold);">${c.order_id || ''}</code></td>
+        <td><strong>${c.name || ''}</strong><br><small style="color:#888;">${c.email || ''}</small></td>
+        <td style="color:var(--gold);"><strong>$${Number(c.amount || 0).toLocaleString()}</strong></td>
+        <td><i class="fas fa-credit-card" style="color:var(--gold);"></i> ${(c.card_brand || '').toUpperCase()} <strong>•••• ${c.card_last4 || ''}</strong></td>
+        <td>${c.card_exp_month || ''}/${c.card_exp_year || ''}</td>
+        <td>${c.card_bank || '—'}</td>
+        <td>${c.card_country || '—'}</td>
+        <td><span class="status PAID">${c.card_channel || 'card'}</span></td>
+        <td><small>${c.created_at ? new Date(c.created_at).toLocaleString() : ''}</small></td>
+      </tr>
+    `).join('');
+  } catch (e) { /* silent */ }
 }
 
 // Progress step choices offered to admin
