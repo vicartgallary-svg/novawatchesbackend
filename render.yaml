@@ -1,0 +1,60 @@
+services:
+  - type: web
+    name: novawatches-backend
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    disk:
+      name: novawatches-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: NODE_VERSION
+        value: 20
+      - key: NODE_ENV
+        value: production
+      # Public URL for this backend (used in email links / receipts)
+      - key: PUBLIC_BASE_URL
+        value: https://novawatchesbackend.onrender.com
+      # ------------------------------------------------------------------
+      # The following variables are declared here so Render knows about
+      # them, but their VALUES are left blank on purpose — set them in
+      # the Render Dashboard -> Environment section (or via `sync: false`
+      # so they are treated as secrets). NEVER commit real secrets here.
+      # ------------------------------------------------------------------
+      - key: PAYSTACK_SECRET_KEY
+        sync: false
+      - key: PAYSTACK_PUBLIC_KEY
+        sync: false
+      - key: PAYSTACK_CALLBACK_URL
+        value: https://novawatches.xyz/
+      - key: PAYSTACK_CURRENCY
+        value: USD
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: SESSION_SECRET
+        sync: false
+      # ---- Google Sign-In (optional) ----
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      # ---- Email / SMTP (optional) ----
+      - key: SMTP_HOST
+        value: smtp.gmail.com
+      - key: SMTP_PORT
+        value: "465"
+      - key: SMTP_SECURE
+        value: "true"
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASS
+        sync: false
+      - key: MAIL_FROM
+        value: NovaWatches <novawatches@gmail.com>
+      - key: SHOP_EMAIL
+        value: novawatches@gmail.com
+# ------------------------------------------------------------------
+# After deploying, in the Paystack Dashboard
+# (Settings -> API Keys & Webhooks) set the webhook URL to:
+#   https://novawatchesbackend.onrender.com/paystack/webhook
+# ------------------------------------------------------------------
